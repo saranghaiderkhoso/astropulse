@@ -49,15 +49,22 @@ jobs:
         with:
           distribution: "temurin"
           java-version: ${{ env.JAVA_VERSION }}
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install required Android SDK packages
+      # The ubuntu-latest image already ships a complete Android SDK.
+      # We deliberately do NOT use android-actions/setup-android here: its v3
+      # release runs `sdkmanager tools`, and Google removed the legacy 'tools'
+      # package from the repository, which fails the job with exit code 1
+      # ("Failed to find package 'tools'").
+      - name: Verify Android SDK is present
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
-
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "Using SDK at: $SDK"
+          ls -1 "$SDK" || true
+          SDKMANAGER=$(command -v sdkmanager || echo "$SDK/cmdline-tools/latest/bin/sdkmanager")
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
       # ------------------------------------------------------------------
       - name: Install npm dependencies
         run: npm install --no-audit --no-fund
