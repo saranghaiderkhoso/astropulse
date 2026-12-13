@@ -1,0 +1,46 @@
+{
+  "appId": "com.sarang.astropulse",
+  "appName": "AstroPulse",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "backgroundColor": "#030612",
+  "androidScheme": "https",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "backgroundColor": "#030612",
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true,
+    "useLegacyBridge": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 1200,
+      "launchAutoHide": true,
+      "backgroundColor": "#030612",
+      "androidScaleType": "CENTER_CROP",
+      "showSpinner": false,
+      "splashFullScreen": true,
+      "splashImmersive": true
+    },
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#030612",
+      "overlaysWebView": false,
+      "autoHide": false
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_astropulse",
+      "iconColor": "#54E6FF",
+      "sound": "beep.wav"
+    },
+    "Geolocation": {
+      "permissions": [
+        "location"
+      ]
+    }
+  }
+}

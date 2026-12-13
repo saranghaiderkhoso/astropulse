@@ -1,0 +1,527 @@
+name: Build AstroPulse APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Gradle assemble task"
+        required: true
+        default: "assembleDebug"
+        type: choice
+        options:
+          - assembleDebug
+          - assembleRelease
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astropulse-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "20"
+  JAVA_VERSION: "17"
+  APP_ID: "com.sarang.astropulse"
+  APK_TASK: ${{ github.event.inputs.build_type || 'assembleDebug' }}
+
+jobs:
+  build-apk:
+    name: Capacitor → Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      # ------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }} (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      # ------------------------------------------------------------------
+      - name: Install npm dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Verify web bundle exists
+        run: |
+          test -f www/index.html || { echo "::error::www/index.html missing"; exit 1; }
+          echo "Web bundle size: $(du -h www/index.html | cut -f1)"
+
+      # ------------------------------------------------------------------
+      - name: Add Android platform
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          else
+            echo "android/ already present — skipping cap add"
+          fi
+
+      - name: Sync Capacitor web assets & plugins
+        run: npx cap sync android
+
+      # ------------------------------------------------------------------
+      # ANDROID MANIFEST: permissions, sensor features, widget receiver
+      # ------------------------------------------------------------------
+      - name: Inject permissions, features and widget receiver into AndroidManifest.xml
+        run: |
+          set -euo pipefail
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          test -f "$MANIFEST" || { echo "::error::$MANIFEST not found"; exit 1; }
+
+          python3 - "$MANIFEST" <<'PY'
+          import sys, re, io
+
+          path = sys.argv[1]
+          src = io.open(path, encoding="utf-8").read()
+
+          PERMISSIONS = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.USE_EXACT_ALARM",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.VIBRATE",
+              "android.permission.WAKE_LOCK",
+          ]
+
+          FEATURES = [
+              ("android.hardware.sensor.compass", True),
+              ("android.hardware.sensor.accelerometer", True),
+              ("android.hardware.sensor.gyroscope", False),
+              ("android.hardware.location.gps", False),
+          ]
+
+          # 1. drop any block we previously injected (idempotent re-runs)
+          src = re.sub(r"\n?\s*<!-- ASTROPULSE-INJECTED-START -->.*?<!-- ASTROPULSE-INJECTED-END -->", "", src, flags=re.S)
+
+          # 2. de-duplicate the permissions we manage
+          for perm in PERMISSIONS:
+              src = re.sub(r"\s*<uses-permission[^>]*android:name=\"%s\"[^>]*/>" % re.escape(perm), "", src)
+
+          perms_xml = "\n".join('    <uses-permission android:name="%s" />' % p for p in PERMISSIONS)
+          feats_xml = "\n".join(
+              '    <uses-feature android:name="%s" android:required="%s" />' % (n, "true" if req else "false")
+              for n, req in FEATURES
+          )
+
+          receiver_xml = "        <receiver\n" \
+                         "            android:name=\".AstroPulseWidgetProvider\"\n" \
+                         "            android:exported=\"true\"\n" \
+                         "            android:label=\"@string/widget_name\">\n" \
+                         "            <intent-filter>\n" \
+                         "                <action android:name=\"android.appwidget.action.APPWIDGET_UPDATE\" />\n" \
+                         "            </intent-filter>\n" \
+                         "            <meta-data\n" \
+                         "                android:name=\"android.appwidget.provider\"\n" \
+                         "                android:resource=\"@xml/astropulse_widget_info\" />\n" \
+                         "        </receiver>"
+
+          block = ("    <!-- ASTROPULSE-INJECTED-START -->\n"
+                   + perms_xml + "\n"
+                   + feats_xml + "\n"
+                   + "    <!-- ASTROPULSE-INJECTED-END -->\n")
+
+          # 3. insert permissions/features right after <manifest ...>
+          m = re.search(r"<manifest\b[^>]*>", src)
+          if not m:
+              raise SystemExit("no <manifest> tag found")
+          src = src[:m.end()] + "\n" + block + src[m.end():]
+
+          # 4. inject widget receiver before </application>
+          if "AstroPulseWidgetProvider" not in src:
+              src = src.replace("</application>", receiver_xml + "\n    </application>", 1)
+
+          io.open(path, "w", encoding="utf-8").write(src)
+          print("AndroidManifest.xml patched: %d permissions, %d features, widget receiver" % (len(PERMISSIONS), len(FEATURES)))
+          PY
+
+          echo "----- patched manifest (head) -----"
+          sed -n '1,70p' "$MANIFEST"
+
+      - name: Generate AstroPulseWidgetProvider.java
+        run: |
+          set -euo pipefail
+          JAVA_DIR="android/app/src/main/java/com/sarang/astropulse"
+          mkdir -p "$JAVA_DIR"
+          cat > "$JAVA_DIR/AstroPulseWidgetProvider.java" <<'JAVA'
+          package com.sarang.astropulse;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.widget.RemoteViews;
+
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+          import java.util.TimeZone;
+
+          /**
+           * AstroPulse - native Android home-screen widget.
+           *
+           * Reads the two summary strings the web layer mirrors into Capacitor's
+           * Preferences storage (SharedPreferences file "CapacitorStorage"):
+           *
+           *   widget_launch_summary  e.g. "Falcon 9 | Starlink G12 . T-04h 59m"
+           *   widget_iss_summary     e.g. "ISS 27.10, 68.20 . 419 km . 27,580 km/h"
+           *
+           * Zero network access required, so it keeps working at a dark-sky site.
+           */
+          public class AstroPulseWidgetProvider extends AppWidgetProvider {
+
+              public static final String ACTION_REFRESH = "com.sarang.astropulse.WIDGET_REFRESH";
+
+              private static final String PREFS_NAME = "CapacitorStorage";
+              private static final String KEY_LAUNCH = "widget_launch_summary";
+              private static final String KEY_ISS = "widget_iss_summary";
+
+              private static final String FALLBACK_LAUNCH = "Open AstroPulse to sync launches";
+              private static final String FALLBACK_ISS = "ISS telemetry awaiting sync";
+
+              @Override
+              public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
+                  for (int appWidgetId : appWidgetIds) {
+                      updateWidget(context, appWidgetManager, appWidgetId);
+                  }
+              }
+
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  super.onReceive(context, intent);
+                  if (intent != null && ACTION_REFRESH.equals(intent.getAction())) {
+                      refreshAll(context);
+                  }
+              }
+
+              public static void refreshAll(Context context) {
+                  AppWidgetManager mgr = AppWidgetManager.getInstance(context);
+                  int[] ids = mgr.getAppWidgetIds(new ComponentName(context, AstroPulseWidgetProvider.class));
+                  for (int id : ids) {
+                      updateWidget(context, mgr, id);
+                  }
+              }
+
+              private static void updateWidget(Context context, AppWidgetManager appWidgetManager, int appWidgetId) {
+                  RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.astropulse_widget);
+
+                  String launch = readPref(context, KEY_LAUNCH, FALLBACK_LAUNCH);
+                  String iss = readPref(context, KEY_ISS, FALLBACK_ISS);
+
+                  views.setTextViewText(R.id.widget_launch, launch);
+                  views.setTextViewText(R.id.widget_iss, iss);
+
+                  SimpleDateFormat fmt = new SimpleDateFormat("HH:mm", Locale.US);
+                  fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                  views.setTextViewText(R.id.widget_stamp, "UTC " + fmt.format(new Date()));
+
+                  boolean live = iss != null && iss.toUpperCase(Locale.US).contains("ISS ");
+                  views.setTextColor(R.id.widget_status, live ? Color.parseColor("#3DDC97") : Color.parseColor("#FFB347"));
+
+                  Intent launchIntent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+                  if (launchIntent != null) {
+                      launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      PendingIntent pi = PendingIntent.getActivity(
+                              context, 0, launchIntent,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                      views.setOnClickPendingIntent(R.id.widget_root, pi);
+                      views.setOnClickPendingIntent(R.id.widget_launch, pi);
+                      views.setOnClickPendingIntent(R.id.widget_iss, pi);
+                  }
+
+                  appWidgetManager.updateAppWidget(appWidgetId, views);
+              }
+
+              private static String readPref(Context context, String key, String fallback) {
+                  try {
+                      SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                      String value = prefs.getString(key, null);
+                      if (value == null || value.trim().isEmpty() || "null".equals(value)) {
+                          return fallback;
+                      }
+                      // Values may arrive JSON encoded from the Capacitor Preferences mirror.
+                      if (value.length() > 1 && value.startsWith("\"") && value.endsWith("\"")) {
+                          value = value.substring(1, value.length() - 1);
+                      }
+                      if (value.length() > 96) {
+                          value = value.substring(0, 93) + "...";
+                      }
+                      return value;
+                  } catch (Exception e) {
+                      return fallback;
+                  }
+              }
+          }
+          JAVA
+
+      - name: Generate widget layout astropulse_widget.xml
+        run: |
+          set -euo pipefail
+          LAYOUT_DIR="android/app/src/main/res/layout"
+          mkdir -p "$LAYOUT_DIR"
+          cat > "$LAYOUT_DIR/astropulse_widget.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:padding="14dp"
+              android:background="@drawable/astropulse_widget_bg">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical">
+
+                  <TextView
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:text="ASTROPULSE"
+                      android:textColor="#54E6FF"
+                      android:textSize="12sp"
+                      android:textStyle="bold"
+                      android:letterSpacing="0.14"
+                      android:fontFamily="sans-serif-medium" />
+
+                  <TextView
+                      android:id="@+id/widget_status"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="LIVE"
+                      android:textColor="#3DDC97"
+                      android:textSize="9sp"
+                      android:fontFamily="monospace" />
+              </LinearLayout>
+
+              <TextView
+                  android:id="@+id/widget_launch"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:text="No launches cached"
+                  android:textColor="#E8EEFC"
+                  android:textSize="12sp"
+                  android:textStyle="bold"
+                  android:maxLines="2"
+                  android:ellipsize="end" />
+
+              <TextView
+                  android:id="@+id/widget_iss"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="5dp"
+                  android:text="ISS telemetry awaiting sync"
+                  android:textColor="#9AA9C6"
+                  android:textSize="10sp"
+                  android:maxLines="2"
+                  android:ellipsize="end"
+                  android:fontFamily="monospace" />
+
+              <TextView
+                  android:id="@+id/widget_stamp"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="7dp"
+                  android:text="UTC --:--"
+                  android:textColor="#63728F"
+                  android:textSize="8sp"
+                  android:fontFamily="monospace" />
+          </LinearLayout>
+          XML
+
+      - name: Generate widget background drawable
+        run: |
+          set -euo pipefail
+          DRAWABLE_DIR="android/app/src/main/res/drawable"
+          mkdir -p "$DRAWABLE_DIR"
+          cat > "$DRAWABLE_DIR/astropulse_widget_bg.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <corners android:radius="20dp" />
+              <gradient
+                  android:angle="270"
+                  android:startColor="#0B1224"
+                  android:endColor="#030612" />
+              <stroke
+                  android:width="1dp"
+                  android:color="#3354E6FF" />
+          </shape>
+          XML
+
+      - name: Generate widget provider info astropulse_widget_info.xml
+        run: |
+          set -euo pipefail
+          XML_DIR="android/app/src/main/res/xml"
+          mkdir -p "$XML_DIR"
+          cat > "$XML_DIR/astropulse_widget_info.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:initialLayout="@layout/astropulse_widget"
+              android:minWidth="250dp"
+              android:minHeight="110dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="2"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:previewLayout="@layout/astropulse_widget"
+              android:description="@string/widget_description"
+              android:updatePeriodMillis="1800000" />
+          XML
+
+      - name: Generate notification icon, widget strings and beep sound
+        run: |
+          set -euo pipefail
+          RES_DIR="android/app/src/main/res"
+          mkdir -p "$RES_DIR/drawable" "$RES_DIR/values" "$RES_DIR/raw"
+
+          cat > "$RES_DIR/drawable/ic_stat_astropulse.xml" <<'XML'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M12,2a10,10 0 1,0 0,20a10,10 0 1,0 0,-20zM12,4a8,8 0 1,1 0,16a8,8 0 1,1 0,-16zM11,7h2v3.2l2.6,-1.5l1,1.7l-2.6,1.5l2.6,1.5l-1,1.7l-2.6,-1.5V19h-2v-3.2l-2.6,1.5l-1,-1.7l2.6,-1.5l-2.6,-1.5l1,-1.7l2.6,1.5z" />
+          </vector>
+          XML
+
+          cat > "$RES_DIR/values/astropulse_strings.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="widget_name">AstroPulse Mission Widget</string>
+              <string name="widget_description">Live launch countdown and ISS telemetry on your home screen.</string>
+              <string name="notification_channel_name">AstroPulse Mission Alerts</string>
+              <string name="notification_channel_description">T-10 minute heads-ups for launches and ISS passes</string>
+          </resources>
+          XML
+
+          python3 - <<'PY'
+          import struct, wave, math, os
+          path = "android/app/src/main/res/raw/beep.wav"
+          os.makedirs(os.path.dirname(path), exist_ok=True)
+          rate, dur = 22050, 0.18
+          frames = int(rate * dur)
+          with wave.open(path, "w") as w:
+              w.setnchannels(1)
+              w.setsampwidth(2)
+              w.setframerate(rate)
+              data = bytearray()
+              for i in range(frames):
+                  t = i / rate
+                  env = min(1.0, t / 0.01) * min(1.0, (dur - t) / 0.05)
+                  v = int(0.42 * env * 32767 * math.sin(2 * math.pi * 1320 * t))
+                  data += struct.pack("<h", max(-32768, min(32767, v)))
+              w.writeframes(bytes(data))
+          print("generated", path)
+          PY
+
+
+      - name: Enable AndroidX + Jetifier and set SDK versions
+        run: |
+          set -euo pipefail
+          GRADLE_PROPS="android/gradle.properties"
+          touch "$GRADLE_PROPS"
+          grep -q "android.useAndroidX" "$GRADLE_PROPS" || echo "android.useAndroidX=true" >> "$GRADLE_PROPS"
+          grep -q "android.enableJetifier" "$GRADLE_PROPS" || echo "android.enableJetifier=true" >> "$GRADLE_PROPS"
+          echo "org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8" >> "$GRADLE_PROPS"
+          echo "org.gradle.parallel=true" >> "$GRADLE_PROPS"
+
+          # Pin compileSdk/targetSdk to 34 for reproducible CI builds
+          VARS="android/variables.gradle"
+          if [ -f "$VARS" ]; then
+            sed -i 's/compileSdkVersion = .*/compileSdkVersion = 34/' "$VARS"
+            sed -i 's/targetSdkVersion = .*/targetSdkVersion = 34/' "$VARS"
+            sed -i 's/minSdkVersion = .*/minSdkVersion = 23/' "$VARS"
+            cat "$VARS"
+          fi
+
+      - name: Sync capacitor assets after native code generation
+        run: npx cap sync android
+
+      # ------------------------------------------------------------------
+      - name: Grant execute permission to gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build APK (${{ env.APK_TASK }})
+        working-directory: android
+        run: ./gradlew ${{ env.APK_TASK }} --no-daemon --stacktrace
+
+      # ------------------------------------------------------------------
+      - name: Locate built APK
+        id: apk
+        run: |
+          set -euo pipefail
+          APK=$(find android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::No APK produced"
+            exit 1
+          fi
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(basename "$APK")" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astropulse-apk-${{ github.run_number }}
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload debug APK (explicit conventional path)
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Build summary
+        run: |
+          {
+            echo "## 🛰️ AstroPulse APK build"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| App ID | \`com.sarang.astropulse\` |"
+            echo "| Task | \`${{ env.APK_TASK }}\` |"
+            echo "| APK | \`${{ steps.apk.outputs.apk_name }}\` |"
+            echo "| Node | ${{ env.NODE_VERSION }} |"
+            echo "| JDK | ${{ env.JAVA_VERSION }} (Temurin) |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo ""
+            echo "Download the APK from the **Artifacts** section of this run, then sideload it"
+            echo "with \`adb install -r app-debug.apk\` or by tapping the file on the device."
+          } >> "$GITHUB_STEP_SUMMARY"

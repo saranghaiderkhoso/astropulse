@@ -1,0 +1,41 @@
+{
+  "name": "astropulse",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AstroPulse — Orbital Mission Control & Stargazing. Capacitor Android field app for live ISS telemetry, launches, space weather, dark-sky planning and AR sky-pointing.",
+  "author": {
+    "name": "Sarang",
+    "url": "https://github.com/"
+  },
+  "license": "MIT",
+  "keywords": [
+    "capacitor",
+    "android",
+    "astronomy",
+    "iss",
+    "spaceflight",
+    "stargazing"
+  ],
+  "scripts": {
+    "cap:add": "cap add android",
+    "cap:sync": "cap sync android",
+    "cap:open": "cap open android",
+    "build:apk": "cd android && ./gradlew assembleDebug",
+    "android": "npm run cap:sync && npm run build:apk"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/geolocation": "^6.0.1",
+    "@capacitor/local-notifications": "^6.1.0",
+    "@capacitor/motion": "^6.0.0",
+    "@capacitor/preferences": "^6.0.2",
+    "@capacitor/status-bar": "^6.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
